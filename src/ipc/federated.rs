@@ -2902,6 +2902,13 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
     if machines.is_empty() {
         return Ok(false);
     }
+    // A native popup owns the keyboard even while a dock query or selection
+    // is retained underneath it. Forward text and key phases to its endpoint.
+    if dock.rect.is_some_and(|rect| rect.workspace_modal)
+        && matches!(message, ClientMessage::Key(_) | ClientMessage::Paste(_))
+    {
+        return Ok(false);
+    }
     if dock.navigation.is_some() && dock.focus_seen {
         if let ClientMessage::Paste(text) = message {
             if dock.workspace_search.editing() {
@@ -2961,10 +2968,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
                 return Ok(true);
             }
         }
-        if !rect.workspace_modal
-            && key.kind != KeyEventKind::Repeat
-            && crate::app::dock_filter::is_list_search_key(key)
-        {
+        if key.kind != KeyEventKind::Repeat && crate::app::dock_filter::is_list_search_key(key) {
             dock.search_origin = dock.selected_hit.clone();
             dock.search_origin_id = dock.selected_workspace_id.clone();
             dock.search_miss = false;
@@ -2973,10 +2977,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
             paint_dock(terminal, dock, machines, active, &mut None, false)?;
             return Ok(true);
         }
-        if !rect.workspace_modal
-            && key.kind != KeyEventKind::Repeat
-            && crate::app::dock_filter::is_list_filter_key(key)
-        {
+        if key.kind != KeyEventKind::Repeat && crate::app::dock_filter::is_list_filter_key(key) {
             dock.workspace_query.begin();
             dock.dirty = true;
             paint_dock(terminal, dock, machines, active, &mut None, false)?;
@@ -2997,15 +2998,7 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
             paint_dock(terminal, dock, machines, active, &mut None, false)?;
             return Ok(true);
         }
-        if !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
-            // Let the configured prefix and direct chords reach native input.
-            dock.workspace_search.commit();
-            dock.workspace_query.commit();
-            dock.navigation = None;
-            dock.focus_seen = false;
-            return Ok(false);
-        }
-        if !rect.workspace_modal && key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+        if key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
             let rows = visible_dock_rows(machines, active, dock);
             remember_dock_selection(dock, &rows);
             let index = dock.navigation.unwrap_or(0);
@@ -3129,14 +3122,17 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
             }
             return Ok(true);
         }
+        // Let the configured prefix and direct chords reach native input.
+        dock.workspace_search.commit();
+        dock.workspace_query.commit();
+        dock.navigation = None;
+        dock.focus_seen = false;
+        return Ok(false);
     }
     // Navigation stays server-owned. Only translate the native menu anchor
     // into the projected row's position; never interpret keys in a modal.
     if let ClientMessage::Key(key) = message {
-        if key.code == KeyCode::Char('a')
-            && key.modifiers.is_empty()
-            && dock.rect.is_some_and(|rect| !rect.workspace_modal)
-        {
+        if key.code == KeyCode::Char('a') && key.modifiers.is_empty() && dock.rect.is_some() {
             for (hit, area) in &dock.hits {
                 if let Some((endpoint, workspace_id)) = workspace_hit_target(hit, dock, machines) {
                     let workspaces = match &endpoint {
@@ -7777,6 +7773,35 @@ mod tests {
             "search cannot select a workspace the filter hid"
         );
         assert!(dock.selected_hit.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_workspace_popup_receives_keys_and_paste_over_dock_filter() {
+        let _env = crate::persist::test_env("dock-modal-input");
+        let mut client = test_support::ClientHarness::new();
+        client.machines.insert(
+            "box".into(),
+            machine_with_sessions("box", &["default"], MachineState::Online),
+        );
+        let mut rect = shell_rect(None, false);
+        rect.workspace_modal = true;
+        client.dock.rect = Some(rect);
+        client.dock.navigation = Some(0);
+        client.dock.workspace_query.begin();
+        for message in [
+            ClientMessage::Key(KeyCode::Char('a').into()),
+            ClientMessage::Key(KeyCode::Down.into()),
+            ClientMessage::Key(KeyCode::Enter.into()),
+            ClientMessage::Key(KeyCode::Esc.into()),
+            ClientMessage::Paste("branch-name".into()),
+        ] {
+            assert!(
+                !client.input(&message).unwrap(),
+                "the native popup owns input"
+            );
+        }
+        assert!(client.dock.workspace_query.editing());
     }
 
     #[test]
