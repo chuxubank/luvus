@@ -132,6 +132,7 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     assert!(!h.dock.modal_restore.blocked());
     assert_eq!(h.active, Endpoint::Local);
     assert_eq!(h.cursor, Some((3, 4)));
+    assert!(matches!(h.wire(), ClientMessage::TerminalColors(_)));
     assert!(matches!(
         h.wire(),
         ClientMessage::SurfaceInterest(SurfaceInterest::Active)
@@ -191,6 +192,7 @@ fn restore_resize_replaces_enqueued_ticket_and_timeout_restores_only_active_inpu
     .unwrap();
     assert!(!h.dock.modal_restore.blocked());
     assert!(h.candidate.is_none());
+    assert!(matches!(h.wire(), ClientMessage::TerminalColors(_)));
     assert!(matches!(
         h.wire(),
         ClientMessage::SurfaceInterest(SurfaceInterest::Active)
