@@ -18,8 +18,8 @@ pub(super) fn draw(f: &mut RenderTarget, area: Rect, c: &CmdInspect, t: &Theme) 
 
     let w = area.width.saturating_sub(6).clamp(40, 100).min(area.width);
     let h = (c.procs.len() as u16 + 6)
-        .clamp(9, area.height.saturating_sub(2))
-        .min(area.height);
+        .max(9)
+        .min(area.height.saturating_sub(2));
     let modal = centered_rect(area, w, h);
     f.clear_overlay(modal);
     let block = Block::new()

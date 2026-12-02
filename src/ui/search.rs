@@ -30,27 +30,19 @@ fn highlighted_label<'a>(result: &'a SearchMatch, base: Style, accent: Style) ->
     Line::from(spans)
 }
 
+fn modal_rect(area: Rect) -> Rect {
+    super::help::centered_rect(
+        area,
+        area.width.saturating_sub(2).min(100),
+        area.height.saturating_sub(2).min(40),
+    )
+}
+
 pub(super) fn draw_search(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) {
     f.cover_graphics(area);
-    {
-        let buf = f.buffer_mut();
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_bg(t.crust);
-                }
-            }
-        }
-    }
+    f.dim_overlay_background(area, None, t.crust);
 
-    let width = area.width.saturating_sub(2).min(100);
-    let height = area.height.saturating_sub(2).min(40);
-    let modal = Rect::new(
-        area.x + area.width.saturating_sub(width) / 2,
-        area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height,
-    );
+    let modal = modal_rect(area);
     f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)

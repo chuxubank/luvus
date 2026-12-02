@@ -10,7 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Widget};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Widget};
 use ratatui::Frame;
 
 use crate::app::{App, DockKind, Mode, PaneNavigationTarget, Side};
@@ -26,6 +26,8 @@ use crate::ui::theme::{State, Theme};
 pub struct RenderTarget<'a> {
     buf: &'a mut Buffer,
     area: Rect,
+    overlay: Option<Rect>,
+    overlay_dims_background: bool,
     cursor: Option<(u16, u16)>,
     cursor_visible: bool,
     cursor_style: crate::terminal::vt::CursorAppearance,
@@ -38,6 +40,8 @@ impl<'a> RenderTarget<'a> {
         RenderTarget {
             buf,
             area,
+            overlay: None,
+            overlay_dims_background: false,
             cursor: None,
             cursor_visible: false,
             cursor_style: crate::terminal::vt::CursorAppearance::default(),
@@ -57,9 +61,28 @@ impl<'a> RenderTarget<'a> {
     pub(crate) fn cover_graphics(&mut self, area: Rect) {
         self.occlusion.cover(area.intersection(self.area));
     }
+    /// Clear an opaque overlay and record the same bounds for the client-owned dock.
+    /// The wire format carries one rectangle, so stacked overlays use their union.
     pub(crate) fn clear_overlay(&mut self, area: Rect) {
-        self.cover_graphics(area);
-        self.render_widget(ratatui::widgets::Clear, area);
+        let area = self.area.intersection(area);
+        if !area.is_empty() {
+            self.overlay = Some(self.overlay.map_or(area, |rect| rect.union(area)));
+            self.cover_graphics(area);
+            self.render_widget(Clear, area);
+        }
+    }
+    /// Dim the backdrop without occluding the client-owned dock or changing symbols.
+    pub(crate) fn dim_overlay_background(&mut self, area: Rect, fg: Option<Color>, bg: Color) {
+        self.overlay_dims_background = true;
+        let style = Style::new().bg(bg);
+        self.buf
+            .set_style(area, fg.map_or(style, |fg| style.fg(fg)));
+    }
+    pub(crate) fn overlay(&self) -> Option<Rect> {
+        self.overlay
+    }
+    pub(crate) fn overlay_dims_background(&self) -> bool {
+        self.overlay_dims_background
     }
     pub(crate) fn graphics_occlusion(&self) -> crate::terminal::kitty_graphics::Occlusion {
         self.occlusion.clone()
@@ -121,14 +144,7 @@ mod tabbar;
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
     let (cursor, visible) = {
-        let mut target = RenderTarget {
-            buf: f.buffer_mut(),
-            area,
-            cursor: None,
-            cursor_visible: false,
-            cursor_style: crate::terminal::vt::CursorAppearance::default(),
-            occlusion: crate::terminal::kitty_graphics::Occlusion::default(),
-        };
+        let mut target = RenderTarget::new(f.buffer_mut(), area);
         render_into(&mut target, app);
         (target.cursor, target.cursor_visible)
     };
@@ -167,160 +183,6 @@ pub(crate) struct ClientProjection {
     pub shell_overlay: Option<Rect>,
     pub session_slot: Option<Rect>,
     pub session_button: Option<Rect>,
-}
-
-/// Semantic server-owned overlay bounds for a machine-aware thin client.
-/// These bounds come from render geometry, never inferred from cell colors.
-pub(crate) fn shell_overlay_rect(app: &App, area: Rect) -> Option<Rect> {
-    if area.width < 24 || area.height < 6 || app.workspaces.is_empty() {
-        return None;
-    }
-    // The machine-aware client owns the Workspaces rows outside this modal.
-    // Publish the picker's exact bounds so those rows remain visible instead
-    // of treating its dimmed backdrop as an opaque full-screen surface.
-    if app.picker.is_some() {
-        if let Some((_, rect)) = app
-            .picker_rects
-            .iter()
-            .find(|(hit, _)| matches!(hit, crate::app::PickerHit::Modal))
-        {
-            return Some(*rect);
-        }
-    }
-    if let Some(rect) = app.worktree_prompt_rect {
-        return Some(rect);
-    }
-    if let Some((_, rect)) = app
-        .worktree_open_rects
-        .iter()
-        .find(|(hit, _)| matches!(hit, crate::app::PickerHit::Modal))
-    {
-        return Some(*rect);
-    }
-    if app.worktree_delete.is_some() {
-        return Some(files::delete_confirm_rect(area));
-    }
-    if app.ws_rename.is_some() {
-        return Some(picker::rename_rect(area));
-    }
-    if let Some(rect) = app
-        .settings_modal_rect
-        .or(app.changelog_modal_rect)
-        .or(app.named_session_menu_rect)
-    {
-        return Some(rect);
-    }
-
-    let mut popup: Option<Rect> = None;
-    let mut include = |rect: Rect| {
-        if rect.is_empty() {
-            return;
-        }
-        popup = Some(match popup {
-            None => rect,
-            Some(current) => current.union(rect),
-        });
-    };
-    if let Some(menu) = &app.ws_menu {
-        menu.items
-            .iter()
-            .chain(&menu.quick_rects)
-            .for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.tab_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
-        menu.swap_rects.iter().for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.pane_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
-        menu.tab_rects.iter().for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.agent_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.file_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.diff_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.orch_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.session_menu {
-        menu.items.iter().for_each(|(_, rect)| include(*rect));
-    }
-    if let Some(menu) = &app.dock_menu {
-        menu.rects.iter().for_each(|rect| include(*rect));
-    }
-    if let Some(rect) = popup {
-        let left = rect.x.saturating_sub(1).max(area.x);
-        let top = rect.y.saturating_sub(1).max(area.y);
-        let right = rect.right().saturating_add(1).min(area.right());
-        let bottom = rect.bottom().saturating_add(1).min(area.bottom());
-        return Some(Rect::new(
-            left,
-            top,
-            right.saturating_sub(left),
-            bottom.saturating_sub(top),
-        ));
-    }
-
-    let unbounded_overlay = app.settings.is_some()
-        || app.picker.is_some()
-        || app.help_open
-        || app.changelog_open
-        || app.cmd_inspect.is_some()
-        || app.worktree_prompt.is_some()
-        || app.worktree_open.is_some()
-        || app.tab_rename.is_some()
-        || app.ws_rename.is_some()
-        || app.pane_rename.is_some()
-        || app.file_prompt.is_some()
-        || app.file_delete.is_some()
-        || app.worktree_delete.is_some()
-        || app.switcher
-        || app.search.is_some()
-        || app.orch_form.is_some()
-        || app.orch_start.is_some()
-        || app.orch_detail.is_some()
-        || app.mission_detail.is_some()
-        || app.mission_answer.is_some()
-        || app.bar.overflow.is_some();
-    unbounded_overlay.then_some(area)
-}
-
-/// Whether the rendered frame dims every cell behind the modal, including the
-/// Workspaces dock. Context menus and the bar overflow do not; their outside
-/// cells keep the real sidebar background.
-///
-/// Help, command inspect, search, the switcher, and board/mission forms dim
-/// the whole frame too. Their shell overlay is the full viewport, so dock
-/// cells already fall inside it. Settings, the changelog, the folder picker,
-/// and a session-delete confirm publish a smaller rectangle, so the dimmed
-/// sidebar spaces outside that rectangle must be rejected by this flag.
-pub(crate) fn shell_overlay_dims_background(app: &App) -> bool {
-    app.picker.is_some()
-        || app.settings.is_some()
-        || app.help_open
-        || app.changelog_open
-        || app.cmd_inspect.is_some()
-        || app.worktree_prompt.is_some()
-        || app.worktree_open.is_some()
-        || app.tab_rename.is_some()
-        || app.ws_rename.is_some()
-        || app.pane_rename.is_some()
-        || app.file_prompt.is_some()
-        || app.file_delete.is_some()
-        || app.worktree_delete.is_some()
-        || app.switcher
-        || app.search.is_some()
-        || app.orch_form.is_some()
-        || app.orch_start.is_some()
-        || app.orch_detail.is_some()
-        || app.session_delete_confirm.is_some()
-        || (app.active_is_mission()
-            && (app.mission_detail.is_some() || app.mission_answer.is_some()))
 }
 
 pub(crate) fn workspace_picker_modal_rect(area: Rect, mobile: bool) -> Rect {
@@ -409,10 +271,12 @@ pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientPr
     let bar_hits = std::mem::take(&mut app.bar.hits);
     let bar_overflow_hits = std::mem::take(&mut app.bar.overflow_hits);
     let bar_overflow = app.bar.overflow.clone();
-    let search_rects = app
-        .search
-        .as_mut()
-        .map(|search| std::mem::take(&mut search.rects));
+    let search_geometry = app.search.as_mut().map(|search| {
+        (
+            std::mem::take(&mut search.rects),
+            std::mem::take(&mut search.scope_rects),
+        )
+    });
     let ws_menu_state = app.ws_menu.as_mut().map(|menu| {
         (
             std::mem::take(&mut menu.items),
@@ -502,7 +366,7 @@ pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientPr
     let projected_right_seam = app.right_seam;
     let projected_main_area = app.last_main_area;
     let projected_pane_area = app.last_pane_area;
-    let projected_shell_overlay = shell_overlay_rect(app, f.area());
+    let projected_shell_overlay = f.overlay();
     let projected_session_slot = app.named_session_slot_rect;
     let projected_session_button = app.named_session_button_rect;
 
@@ -588,8 +452,8 @@ pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientPr
     app.named_session_button_rect = named_session_button_rect;
     app.named_session_menu_rect = named_session_menu_rect;
     app.named_session_close_rect = named_session_close_rect;
-    if let (Some(rects), Some(search)) = (search_rects, app.search.as_mut()) {
-        search.rects = rects;
+    if let (Some(geometry), Some(search)) = (search_geometry, app.search.as_mut()) {
+        (search.rects, search.scope_rects) = geometry;
     }
     if let (Some(state), Some(menu)) = (ws_menu_state, app.ws_menu.as_mut()) {
         (
@@ -693,6 +557,7 @@ pub(crate) fn retained_pty_eligible(app: &App) -> bool {
         && !app.changelog_open
         && app.cmd_inspect.is_none()
         && app.worktree_prompt.is_none()
+        && app.worktree_open.is_none()
         && app.tab_rename.is_none()
         && app.tab_menu.is_none()
         && app.ws_rename.is_none()
@@ -735,6 +600,8 @@ pub(crate) fn patch_terminal_damage(
 
 fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     f.occlusion = crate::terminal::kitty_graphics::Occlusion::default();
+    f.overlay = None;
+    f.overlay_dims_background = false;
     // Cell-style overlays do not yet publish individual painted spans. Treat
     // these conservatively as opaque, independently of retained-render eligibility.
     if app.selection.is_some()
@@ -2158,7 +2025,9 @@ fn draw_toast(f: &mut RenderTarget, area: Rect, text: &str, t: &Theme) {
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.bottom().saturating_sub(h + 2); // just above the status line
     let rect = Rect::new(x, y, w, h);
-    f.clear_overlay(rect);
+    // A toast covers terminal images but must not claim dock input or enlarge a modal's bounds.
+    f.cover_graphics(rect);
+    f.render_widget(Clear, rect);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.accent).bg(t.surface0))
@@ -2888,6 +2757,203 @@ mod dock_projection_tests {
     }
 
     #[test]
+    fn global_overlays_preserve_uncovered_workspace_rows() {
+        use crate::event::AppEvent;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let _env = crate::persist::test_env("global-overlay-projection");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let area = Rect::new(0, 0, 160, 46);
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        let mut buffer = Buffer::empty(area);
+        for (key, expected) in [
+            ('/', Rect::new(30, 3, 100, 40)),
+            ('?', Rect::new(32, 7, 96, 32)),
+            ('M', Rect::new(50, 1, 60, 44)),
+        ] {
+            app.handle_event(AppEvent::Key(KeyEvent::new(
+                KeyCode::Char(' '),
+                KeyModifiers::CONTROL,
+            )));
+            app.handle_event(AppEvent::Key(KeyEvent::from(KeyCode::Char(key))));
+            let mut target = RenderTarget::new(&mut buffer, area);
+            let projection = render_projection(&mut target, &mut app);
+            assert_eq!(projection.shell_overlay, Some(expected), "prefix+{key}");
+            assert!(target.overlay_dims_background(), "prefix+{key}");
+            let dock = projection
+                .shell_dock
+                .expect("desktop still reserves the dock");
+            assert!(dock.right() <= expected.x, "dock lies outside prefix+{key}");
+            assert_eq!(buffer[(expected.x, expected.y)].symbol(), "┌");
+            app.handle_event(AppEvent::Key(KeyEvent::from(KeyCode::Esc)));
+            let mut target = RenderTarget::new(&mut buffer, area);
+            let closed = render_projection(&mut target, &mut app);
+            assert_eq!(closed.shell_overlay, None, "closed prefix+{key}");
+            assert!(!target.overlay_dims_background());
+        }
+    }
+
+    #[test]
+    fn search_projection_includes_file_menu_and_preserves_scope_hits() {
+        let _env = crate::persist::test_env("search-menu-projection");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let area = Rect::new(0, 0, 160, 46);
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.open_search();
+        app.open_file_path_menu(app.workspaces[0].cwd.join("Cargo.toml"), (138, 30));
+        let mut buffer = Buffer::empty(area);
+        let mut target = RenderTarget::new(&mut buffer, area);
+        render_into(&mut target, &mut app);
+        let scope_hits = app.search.as_ref().unwrap().scope_rects.clone();
+        let search_rect = Rect::new(30, 3, 100, 40);
+        let menu = app
+            .menu_scroll
+            .popup_rect(crate::app::PopupId::File)
+            .unwrap();
+        assert!(menu.right() > search_rect.right());
+        assert_eq!(target.overlay(), Some(search_rect.union(menu)));
+
+        let passive = Rect::new(0, 0, 100, 30);
+        let mut buffer = Buffer::empty(passive);
+        let projection = render_projection(&mut RenderTarget::new(&mut buffer, passive), &mut app);
+        assert_ne!(projection.shell_overlay, Some(search_rect.union(menu)));
+        assert_eq!(app.search.as_ref().unwrap().scope_rects, scope_hits);
+        assert_eq!(
+            app.menu_scroll.popup_rect(crate::app::PopupId::File),
+            Some(menu)
+        );
+    }
+
+    #[test]
+    fn rename_and_board_forms_publish_their_drawn_bounds() {
+        use crate::event::AppEvent;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+        let _env = crate::persist::test_env("rename-board-projection");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let area = Rect::new(0, 0, 160, 46);
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        for (open, title) in [
+            (App::open_orch_form as fn(&mut App), "New task"),
+            (|app: &mut App| app.open_tab_rename(0), "Rename tab"),
+            (
+                |app: &mut App| app.open_pane_rename(app.layout().focus),
+                "Rename pane",
+            ),
+        ] {
+            open(&mut app);
+            let mut buffer = Buffer::empty(area);
+            let mut target = RenderTarget::new(&mut buffer, area);
+            let projection = render_projection(&mut target, &mut app);
+            assert!(target.overlay_dims_background());
+            let dock = projection.shell_dock.unwrap();
+            let modal = projection.shell_overlay.unwrap();
+            assert!(dock.right() <= modal.x, "{title}: {modal:?}");
+            assert_eq!(buffer[(modal.x, modal.y)].symbol(), "┌");
+            assert_eq!(
+                buffer[(modal.right() - 1, modal.bottom() - 1)].symbol(),
+                "┘"
+            );
+            app.handle_event(AppEvent::Key(KeyEvent::from(KeyCode::Esc)));
+            let mut target = RenderTarget::new(&mut buffer, area);
+            let closed = render_projection(&mut target, &mut app);
+            assert_eq!(closed.shell_overlay, None);
+            assert!(!target.overlay_dims_background());
+        }
+    }
+
+    #[test]
+    fn remaining_native_overlays_publish_drawn_bounds() {
+        use crate::app::{CmdInspect, FilePrompt, FilePromptKind, OrchStart, OrchStartStep};
+        use crate::orch::TaskWorkerMode;
+        use crate::ui::theme::State;
+
+        let _env = crate::persist::test_env("native-overlay-bounds");
+        let area = Rect::new(0, 0, 160, 46);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        let pane = app.layout().focus;
+        let cwd = app.workspaces[0].cwd.clone();
+        let check = |app: &mut App, name: &str| {
+            let mut buffer = Buffer::empty(area);
+            let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), app);
+            let dock = projection.shell_dock.unwrap();
+            let modal = projection.shell_overlay.unwrap();
+            assert!(dock.right() <= modal.x, "{name} hides the dock: {modal:?}");
+            assert_eq!(buffer[(modal.x, modal.y)].symbol(), "┌", "{name}");
+            assert_eq!(
+                buffer[(modal.right() - 1, modal.bottom() - 1)].symbol(),
+                "┘",
+                "{name}"
+            );
+        };
+
+        app.cmd_inspect = Some(CmdInspect {
+            pane,
+            cwd: cwd.clone(),
+            procs: Vec::new(),
+            scroll: 0,
+        });
+        check(&mut app, "command inspection");
+        app.cmd_inspect = None;
+        app.file_prompt = Some(FilePrompt {
+            kind: FilePromptKind::NewFile,
+            dir: cwd.clone(),
+            target: None,
+            buffer: String::new(),
+            error: None,
+        });
+        check(&mut app, "file prompt");
+        app.file_prompt = None;
+        app.file_delete = Some(cwd.join("fixture.txt"));
+        check(&mut app, "file deletion confirmation");
+        app.file_delete = None;
+        app.open_orch_board();
+        let task = app
+            .orch
+            .add_task("projection fixture".into(), vec![], vec![], None)
+            .unwrap();
+        for step in [OrchStartStep::Mode, OrchStartStep::Agent] {
+            app.orch_start = Some(OrchStart {
+                task: task.id.clone(),
+                cursor: 0,
+                step,
+                mode: TaskWorkerMode::Workspace,
+                shared_workers: 0,
+            });
+            check(&mut app, "task start");
+        }
+        app.orch_start = None;
+        app.orch_detail = Some(task.id);
+        check(&mut app, "task detail");
+        app.orch_detail = None;
+        let status = app.status.get_mut(&pane).unwrap();
+        status.agent = "claude".into();
+        status.state = State::Blocked;
+        app.open_mission_control(0);
+        app.mission_rows = app.build_mission_rows();
+        assert!(!app.mission_rows.is_empty());
+        app.mission_detail = Some(0);
+        check(&mut app, "Mission Control detail");
+        app.mission_detail = None;
+        app.mission_answer = Some("fixture".into());
+        check(&mut app, "Mission Control answer");
+        app.mission_answer = None;
+        app.bar.overflow = Some(crate::bar::OverflowPopup {
+            region: crate::bar::BarRegion::TopRight,
+            keys: vec!["module:status".into()],
+            rect: Rect::ZERO,
+        });
+        check(&mut app, "bar overflow");
+    }
+
+    #[test]
     fn workspace_dialogs_preserve_dock_rows_outside_their_bounds() {
         use crate::app::WsMenuItem;
         let _env = crate::persist::test_env("workspace-dialog-projection");
@@ -2918,44 +2984,45 @@ mod dock_projection_tests {
     }
 
     #[test]
+    fn toast_does_not_claim_workspace_modal_input() {
+        let _env = crate::persist::test_env("toast-dock-projection");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let area = Rect::new(0, 0, 160, 46);
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
+        app.show_toast("Copied");
+        let mut buffer = Buffer::empty(area);
+        let mut target = RenderTarget::new(&mut buffer, area);
+        let projection = render_projection(&mut target, &mut app);
+        assert!(projection.shell_dock.is_some());
+        assert_eq!(projection.shell_overlay, None);
+        assert!(target.graphics_occlusion().touches(Rect::new(80, 42, 1, 1)));
+    }
+
+    #[test]
     fn settings_dims_sidebar_cells_outside_its_modal() {
         let _env = crate::persist::test_env("settings-whole-frame-dim");
         let (tx, _rx) = std::sync::mpsc::channel();
-        let mut app = App::new(80, 24, tx).unwrap();
-        assert!(!shell_overlay_dims_background(&app));
-
-        app.open_settings();
-        let area = Rect::new(0, 0, 80, 24);
+        let area = Rect::new(0, 0, 160, 46);
+        let mut app = App::new(area.width, area.height, tx).unwrap();
+        app.client_machine_capable = true;
+        app.client_shell_owns_workspaces = true;
         let mut buffer = Buffer::empty(area);
-        let projection = render_projection(&mut RenderTarget::new(&mut buffer, area), &mut app);
-        let overlay = projection
-            .shell_overlay
-            .expect("settings publishes its modal, not the whole frame");
-        assert!(overlay.width < area.width || overlay.height < area.height);
-        assert!(shell_overlay_dims_background(&app));
+        let mut target = RenderTarget::new(&mut buffer, area);
+        app.open_settings();
+        let projection = render_projection(&mut target, &mut app);
+        let dock = projection.shell_dock.unwrap();
+        let overlay = projection.shell_overlay.unwrap();
+        assert!(overlay.intersection(dock).is_empty());
+        assert!(target.overlay_dims_background());
+        // The backdrop still hides terminal graphics behind the modal.
+        assert!(target.graphics_occlusion().touches(dock));
 
         app.settings = None;
-        app.help_open = true;
-        assert!(shell_overlay_dims_background(&app));
-        assert_eq!(shell_overlay_rect(&app, area), Some(area));
-
-        app.help_open = false;
-        app.changelog_open = true;
-        assert!(shell_overlay_dims_background(&app));
-
-        app.changelog_open = false;
-        app.orch_form = Some(crate::app::OrchForm::for_kind(
-            crate::app::OrchFormKind::Task,
-        ));
-        assert!(
-            shell_overlay_dims_background(&app),
-            "a board form dims the frame behind its modal"
-        );
-        app.orch_form = None;
-        assert!(
-            !shell_overlay_dims_background(&app),
-            "a closed board form leaves sidebar spaces sampleable"
-        );
+        let closed = render_projection(&mut target, &mut app);
+        assert_eq!(closed.shell_overlay, None);
+        assert!(!target.overlay_dims_background());
     }
 }
 

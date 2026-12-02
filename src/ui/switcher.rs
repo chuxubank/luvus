@@ -19,16 +19,7 @@ pub(super) fn draw_switcher(f: &mut RenderTarget, area: Rect, app: &mut App, t: 
     app.switcher_scope_rects.clear();
     // Dim the whole screen.
     f.cover_graphics(area);
-    {
-        let buf = f.buffer_mut();
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                if let Some(c) = buf.cell_mut((x, y)) {
-                    c.set_bg(t.crust);
-                }
-            }
-        }
-    }
+    f.dim_overlay_background(area, None, t.crust);
     let w = area.width.saturating_sub(2).min(60);
     let h = area.height.saturating_sub(2);
     let mx = area.x + (area.width.saturating_sub(w)) / 2;

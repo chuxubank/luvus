@@ -465,14 +465,7 @@ fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
 
 fn dim_backdrop(f: &mut RenderTarget, area: Rect, t: &Theme) {
     f.cover_graphics(area);
-    let buf = f.buffer_mut();
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buf[(x, y)];
-            cell.set_fg(t.overlay0);
-            cell.set_bg(t.crust);
-        }
-    }
+    f.dim_overlay_background(area, Some(t.overlay0), t.crust);
 }
 
 fn hline(f: &mut RenderTarget, x: u16, y: u16, w: u16, t: &Theme) {
