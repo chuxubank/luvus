@@ -253,6 +253,8 @@ impl App {
     pub fn close_settings(&mut self) {
         self.settings = None;
         self.module_setting_edit = None;
+        // Republish the undimmed background even if the dock geometry is unchanged.
+        self.force_redraw = true;
     }
 
     /// Open the changelog modal (click the status-line version number), scrolled to
