@@ -1379,7 +1379,7 @@ fn latest_client(clients: &Clients) -> Option<u64> {
 }
 
 /// Adopt the foreground client's per-display state. Cell pixels drive automatic
-/// split geometry; the palette only matters for the `terminal` theme.
+/// split geometry; host colors can update the UI theme and pane appearance.
 fn apply_foreground_client(app: &mut App, clients: &Clients, foreground: Option<u64>) {
     let Some(client) = foreground.and_then(|id| clients.get(&id)) else {
         app.host_draw
