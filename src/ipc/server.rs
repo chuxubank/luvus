@@ -490,6 +490,7 @@ pub fn run() -> Result<()> {
     // rate so their final coalesced revision is not delayed.
     let mut last_rearm = Instant::now();
     loop {
+        terminal_theme.store(app.wants_host_color_probe(), Ordering::Relaxed);
         // Pending + clients attached → wait only until the cap frees up.
         // Otherwise sleep until the next real deadline, or block on the
         // channel when nothing is due (PTY/API/client/signal wake the loop).
