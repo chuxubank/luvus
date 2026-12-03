@@ -159,12 +159,9 @@ impl ColorReplyFilter {
         let Event::Key(key) = &event else {
             // Resize comes from the host window, not the terminal byte stream.
             // It neither interrupts a confirmed OSC nor renews its deadline.
-            if matches!(self.state, ReplyState::Reply { .. }) {
-                if matches!(event, Event::Resize(..)) {
-                    return DecodedEvents::One(event);
-                }
-                self.pending.push(event);
-                return self.replay();
+            if matches!(event, Event::Resize(..)) && matches!(self.state, ReplyState::Reply { .. })
+            {
+                return DecodedEvents::One(event);
             }
             return self.passthrough(event);
         };
@@ -175,11 +172,7 @@ impl ColorReplyFilter {
         let bytes = encoded.as_slice();
         if matches!(self.state, ReplyState::Reply { .. }) {
             if bytes.is_empty() {
-                if matches!(event, Event::Resize(..)) {
-                    return DecodedEvents::One(event);
-                }
-                self.pending.push(event);
-                return self.replay();
+                return self.passthrough(event);
             }
             let (mut escape, until, kind) = match self.state {
                 ReplyState::Reply {
@@ -275,8 +268,6 @@ impl ColorReplyFilter {
                 .iter()
                 .any(|prefix| prefix.as_bytes().starts_with(&self.bytes))
             {
-                // A bare ESC ] is not yet \x1b]10;, \x1b]11;, or \x1b]4;N;.
-                // Hold it only for the short prefix timeout.
                 self.state = ReplyState::Prefix;
                 if self.bytes.starts_with(b"\x1b]") {
                     self.arm_color_hold(now);
@@ -778,10 +769,7 @@ mod tests {
                     filter.push(event, now).for_each(|event| output.push(event));
                 }
                 assert!(filter.bytes.is_empty());
-                assert!(
-                    !filter.pending.is_empty(),
-                    "the matched prefix stays held until the terminator"
-                );
+                assert!(filter.pending.is_empty());
                 assert_eq!(filter.deadline, Some(now + REPLY_IDLE_TIMEOUT));
                 let tail = [b"aaaa/bbbb".as_slice(), terminator, b"z"].concat();
                 for event in super::super::decode_pending_input(&tail) {
@@ -823,11 +811,14 @@ mod tests {
     }
 
     #[test]
-    fn malformed_reply_text_is_released_instead_of_held() {
-        let output = filter_bytes(b"\x1b]10;not-a-color\x07z");
-        let text = key_text(&output);
-        assert!(text.contains("not-a-color"), "{text:?}");
-        assert!(text.contains('z'), "{text:?}");
+    fn malformed_and_oversized_replies_never_replay_confirmed_headers() {
+        for body in ["not-a-color".to_string(), "a".repeat(4096)] {
+            let bytes = format!("\x1b]10;{body}\x07z");
+            assert_eq!(
+                filter_bytes(bytes.as_bytes()),
+                super::super::decode_pending_input(b"z")
+            );
+        }
     }
 
     #[test]
@@ -838,35 +829,38 @@ mod tests {
         for event in super::super::decode_pending_input(b"\x1b]10;") {
             filter.push(event, now).for_each(|event| output.push(event));
         }
-        filter
-            .push(Event::Key(KeyCode::Char('a').into()), now)
-            .for_each(|event| output.push(event));
-        assert!(filter.pending.is_empty());
-        assert!(key_text(&output).contains('a'), "{output:?}");
+        for i in 1..=3 {
+            filter
+                .push(
+                    Event::Key(KeyCode::Char('a').into()),
+                    now + PREFIX_TIMEOUT * (i * 10),
+                )
+                .for_each(|event| output.push(event));
+            assert!(filter.bytes.is_empty());
+            assert!(filter.pending.is_empty());
+        }
         filter
             .push(
                 Event::Key(KeyCode::Char('z').into()),
-                now + Duration::from_millis(1),
+                now + REPLY_MAX_DURATION,
             )
             .for_each(|event| output.push(event));
-        assert!(key_text(&output).contains('z'), "{output:?}");
+        assert_eq!(output, super::super::decode_pending_input(b"z"));
     }
 
     #[test]
     fn new_escape_sequence_interrupts_a_truncated_reply() {
         for follow in [b"\x1b[A".as_slice(), b"\x1b]11;rgb:aa/bb/cc\x07z"] {
             let bytes = [b"\x1b]10;rgb:ffff/".as_slice(), follow].concat();
-            let output = filter_bytes(&bytes);
-            let text = key_text(&output);
-            assert!(text.contains("rgb:ffff/"), "{text:?}");
-            if follow.starts_with(b"\x1b]") {
-                assert!(text.ends_with('z'), "{text:?}");
-                assert!(!text.contains("aa/bb/cc"), "{text:?}");
+            let expected = if follow.starts_with(b"\x1b]") {
+                b"z".as_slice()
             } else {
-                assert!(output
-                    .iter()
-                    .any(|event| matches!(event, Event::Key(key) if key.code == KeyCode::Up)));
-            }
+                follow
+            };
+            assert_eq!(
+                filter_bytes(&bytes),
+                super::super::decode_pending_input(expected)
+            );
         }
     }
 
@@ -882,8 +876,7 @@ mod tests {
             filter
                 .push(event.clone(), now)
                 .for_each(|event| output.push(event));
-            assert_eq!(output.last(), Some(&event));
-            assert!(key_text(&output).contains("rgb:ffff/"), "{output:?}");
+            assert_eq!(output, vec![event]);
             assert!(filter.deadline.is_none());
         }
     }
