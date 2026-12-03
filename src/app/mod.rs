@@ -4743,8 +4743,14 @@ impl App {
         }
     }
 
+    /// OSC palette probes are needed for the terminal theme and automatic
+    /// light/dark theme following. Keep this decision centralized so client
+    /// handshakes and runtime theme changes agree.
+    pub(crate) fn wants_host_color_probe(&self) -> bool {
+        self.config.theme == "terminal" || self.config.theme_follow.auto_switch
+    }
+
     /// Apply colors reported by the terminal displaying the foreground client.
-    ///
     /// The Terminal UI theme stays on Reset and ANSI indexes so the host palette
     /// can redraw it. A manual theme is left alone unless `theme_follow.auto_switch`
     /// selects a known theme. Pane queries retain the probed host colors.

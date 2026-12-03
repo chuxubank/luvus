@@ -375,6 +375,15 @@ pub struct ShellDockBlock {
     pub height: u16,
 }
 
+impl ShellDockBlock {
+    pub(super) fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.x
+            && x < self.x.saturating_add(self.width)
+            && y >= self.y
+            && y < self.y.saturating_add(self.height)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShellResize {
     pub left: bool,

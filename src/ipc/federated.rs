@@ -7826,7 +7826,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn native_workspace_popup_receives_keys_and_paste_over_dock_filter() {
+    fn native_workspace_popup_receives_keys_and_paste_over_dock_filter_harness() {
         let _env = crate::persist::test_env("dock-modal-input");
         let mut client = test_support::ClientHarness::new();
         client.machines.insert(
