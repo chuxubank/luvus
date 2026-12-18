@@ -34,6 +34,103 @@ pub fn directory_identity(path: &Path) -> Option<DirectoryIdentity> {
     }
 }
 
+/// Create an empty file that is readable only by the current user, and prove
+/// that privacy before the caller writes any secret bytes. `None` means the
+/// platform cannot prove the file is owner-only.
+pub(crate) fn create_private_file(path: &Path) -> Option<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true).mode(0o600);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(path).ok()?;
+        let metadata = file.metadata().ok();
+        let mode = metadata
+            .as_ref()
+            .map(|metadata| metadata.permissions().mode() & 0o777);
+        let owner_only = metadata.as_ref().is_some_and(|metadata| {
+            metadata.file_type().is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && mode.is_some_and(|mode| mode & 0o077 == 0)
+        });
+        // `mode(0o600)` is still filtered by umask. `umask 0277` leaves
+        // `0400`, which is owner-only but not writable. Normalize that back
+        // to `0600`. Any group or other bit is a failed privacy proof.
+        if !owner_only {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        if mode != Some(0o600) {
+            if file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
+            let normalized = file
+                .metadata()
+                .ok()
+                .map(|metadata| metadata.permissions().mode() & 0o777);
+            if normalized != Some(0o600) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
+        }
+        Some(file)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_owner_file(path).ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Privacy of the already-open file, from that descriptor. Callers must not
+/// reopen the path: a replacement between open and check would be a different
+/// object.
+pub(crate) fn opened_file_is_user_private(file: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        let mode = metadata.permissions().mode() & 0o777;
+        metadata.file_type().is_file()
+            && mode & 0o077 == 0
+            && metadata.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        windows::handle_is_owner_private(file.as_raw_handle())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
+    }
+}
+
 /// Atomically move a completed same-directory temporary file over `destination`.
 /// Windows needs replace-existing semantics that `std::fs::rename` does not
 /// provide consistently; Unix rename already has the required behavior.
@@ -534,6 +631,85 @@ pub fn ancestor_commands(_pid: u32) -> Vec<String> {
     Vec::new()
 }
 
+/// Ordinary-user marker for `pid`. `None` when the process is missing,
+/// elevated, or its real and effective identities differ.
+pub fn process_user_marker(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            let Some(rest) = line.strip_prefix("Uid:") else {
+                continue;
+            };
+            let mut ids = rest.split_whitespace();
+            let real = ids.next()?.parse::<u32>().ok()?;
+            let effective = ids.next()?.parse::<u32>().ok()?;
+            if real != effective || effective == 0 {
+                return None;
+            }
+            return Some(format!("unix:{effective}"));
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::mem::{size_of, zeroed};
+        unsafe {
+            let mut info: libc::proc_bsdinfo = zeroed();
+            let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let read = libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            );
+            if read < size || info.pbi_uid == 0 || info.pbi_uid != info.pbi_ruid {
+                return None;
+            }
+            Some(format!("unix:{}", info.pbi_uid))
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let _ = pid;
+        None
+    }
+    #[cfg(windows)]
+    {
+        windows::process_resume_user(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Marker for this process when it is an ordinary, unelevated user.
+#[cfg(windows)]
+pub fn current_resume_user() -> Option<String> {
+    windows::current_resume_user()
+}
+
+/// One parent map for the whole process table. Callers that walk several
+/// ancestors must reuse this snapshot instead of reading the table per hop.
+pub fn process_parents() -> Option<std::collections::HashMap<u32, u32>> {
+    #[cfg(unix)]
+    {
+        let (_, children) = names_only_table()?;
+        Some(parent_map(&children))
+    }
+    #[cfg(windows)]
+    {
+        windows::process_parents()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 /// Whether process `pid` runs inside the process tree rooted at `root`, the
 /// root included. `None` when this platform cannot inspect process trees.
 pub fn process_is_within(root: u32, pid: u32) -> Option<bool> {
@@ -546,11 +722,7 @@ pub fn process_is_within(root: u32, pid: u32) -> Option<bool> {
     }
     #[cfg(windows)]
     {
-        Some(
-            windows::process_tree(root)
-                .iter()
-                .any(|info| info.pid == pid),
-        )
+        Some(process_tree(root).iter().any(|info| info.pid == pid))
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -850,6 +1022,46 @@ pub fn process_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
+/// Flush a file or directory to disk. Some network and shared filesystems do
+/// not support this at all. The data is written there as well as it can be,
+/// so only a real failure is an error.
+pub(crate) fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    let result = file.sync_all();
+    // macOS uses F_FULLFSYNC, which fewer filesystems support than fsync, and
+    // they refuse it with different errors. fsync reports a real failure too.
+    #[cfg(target_vendor = "apple")]
+    let result = result.or_else(|_| {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    });
+    match result {
+        Err(error) if sync_is_unsupported(&error) => Ok(()),
+        result => result,
+    }
+}
+
+fn sync_is_unsupported(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error().is_some_and(|code| {
+            code == libc::EINVAL
+                || code == libc::ENOTSUP
+                || code == libc::EOPNOTSUPP
+                || code == libc::ENOSYS
+                || code == libc::ENOTTY
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// PID-reuse-safe process lifetime marker captured for the public terminal
 /// backend. The value is opaque on the wire and compared only on its native OS.
 #[cfg(target_os = "linux")]
@@ -862,8 +1074,15 @@ pub fn process_start_marker(pid: u32) -> Option<String> {
     tail.split_whitespace().nth(19).map(str::to_string)
 }
 
+#[cfg(target_os = "linux")]
+fn process_parent(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let tail = stat.rsplit_once(") ")?.1;
+    tail.split_whitespace().nth(1)?.parse().ok()
+}
+
 #[cfg(target_os = "macos")]
-pub fn process_start_marker(pid: u32) -> Option<String> {
+fn macos_bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
     use std::mem::{size_of, zeroed};
     unsafe {
         let mut info: libc::proc_bsdinfo = zeroed();
@@ -875,13 +1094,50 @@ pub fn process_start_marker(pid: u32) -> Option<String> {
             &mut info as *mut _ as *mut libc::c_void,
             size,
         );
-        if read < size {
-            return None;
+        (read >= size).then_some(info)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_start_marker(pid: u32) -> Option<String> {
+    let info = macos_bsdinfo(pid)?;
+    Some(format!(
+        "{}.{:06}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn process_parent(pid: u32) -> Option<u32> {
+    macos_bsdinfo(pid).map(|info| info.pbi_ppid)
+}
+
+/// Parents of `pids` and of every process above them, without listing the
+/// whole system or starting `ps`. A process that cannot be read is left out,
+/// as it is from [`process_parents`].
+pub(crate) fn process_ancestry(pids: &[u32]) -> Option<ProcessParents> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut parents = ProcessParents::new();
+        for &start in pids {
+            let mut pid = start;
+            for _ in 0..=64 {
+                if pid <= 1 || parents.contains_key(&pid) {
+                    break;
+                }
+                let Some(parent) = process_parent(pid) else {
+                    break;
+                };
+                parents.insert(pid, parent);
+                pid = parent;
+            }
         }
-        Some(format!(
-            "{}.{:06}",
-            info.pbi_start_tvsec, info.pbi_start_tvusec
-        ))
+        Some(parents)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pids;
+        process_parents()
     }
 }
 
@@ -1160,16 +1416,32 @@ type PsTable = (
 #[cfg(unix)]
 fn ps_table() -> Option<PsTable> {
     #[cfg(target_os = "linux")]
-    if let Some(t) = proc_fs_table() {
+    if let Some(t) = proc_fs_table(false) {
         return Some(t);
     }
-    ps_command_table()
+    ps_command_table("pid=,ppid=,args=")
 }
 
-/// Walk `/proc/<pid>/{stat,cmdline}` into the process table. `None` only if
-/// `/proc` itself can't be listed (not mounted), so callers fall back to `ps`.
+/// `comm` and `ppid` from `/proc/<pid>/stat`. `comm` may contain spaces and
+/// parentheses, so the fixed fields start after the last `)`.
 #[cfg(target_os = "linux")]
-fn proc_fs_table() -> Option<PsTable> {
+fn proc_stat_identity(stat: &str) -> Option<(String, u32)> {
+    let (head, tail) = stat.rsplit_once(')')?;
+    let comm = head.split_once('(')?.1;
+    if comm.is_empty() {
+        return None;
+    }
+    let mut fields = tail.split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    Some((comm.to_string(), ppid))
+}
+
+/// Walk `/proc` into the process table. `None` only if `/proc` itself can't
+/// be listed (not mounted), so callers fall back to `ps`. `names_only` reads
+/// the `stat` comm and never `cmdline`, so private argv stays unread.
+#[cfg(target_os = "linux")]
+fn proc_fs_table(names_only: bool) -> Option<PsTable> {
     use std::collections::HashMap;
     let mut cmd: HashMap<u32, String> = HashMap::new();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -1178,35 +1450,28 @@ fn proc_fs_table() -> Option<PsTable> {
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        // `/proc/<pid>/stat` is `pid (comm) state ppid …`; comm can contain
-        // spaces and parens, so split after the *last* ')' before reading the
-        // fixed fields. ppid is then the second whitespace token (after state).
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        let Some((_, tail)) = stat.rsplit_once(')') else {
-            continue;
-        };
-        let mut fields = tail.split_whitespace();
-        let _state = fields.next();
-        let Some(Ok(ppid)) = fields.next().map(str::parse::<u32>) else {
+        let Some((comm, ppid)) = proc_stat_identity(&stat) else {
             continue;
         };
         // argv from `cmdline` (NUL-separated), space-joined to match `ps args`.
         // An empty cmdline (kernel thread / zombie) falls back to the bracketed
-        // comm — never an agent, but keeps the tree complete.
-        let command = match std::fs::read(format!("/proc/{pid}/cmdline")) {
-            Ok(bytes) if bytes.iter().any(|&b| b != 0) => bytes
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(String::from_utf8_lossy)
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => stat
-                .split_once('(')
-                .and_then(|(_, r)| r.rsplit_once(')'))
-                .map(|(c, _)| format!("[{c}]"))
-                .unwrap_or_default(),
+        // comm — never an agent, but keeps the tree complete. Names-only
+        // inspection stops at `comm` and does not open `cmdline`.
+        let command = if names_only {
+            comm
+        } else {
+            match std::fs::read(format!("/proc/{pid}/cmdline")) {
+                Ok(bytes) if bytes.iter().any(|&b| b != 0) => bytes
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from_utf8_lossy)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => format!("[{comm}]"),
+            }
         };
         if command.is_empty() {
             continue;
@@ -1217,6 +1482,16 @@ fn proc_fs_table() -> Option<PsTable> {
     // `/proc` always lists at least this process on Linux; an empty map means
     // the read_dir yielded nothing usable, so let `ps` have a try.
     (!cmd.is_empty()).then_some((cmd, children))
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+fn names_only_table() -> Option<PsTable> {
+    proc_fs_table(true).or_else(|| ps_command_table("pid=,ppid=,comm="))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn names_only_table() -> Option<PsTable> {
+    ps_command_table("pid=,ppid=,comm=")
 }
 
 /// The process table from one `ps` invocation — the portable fallback and the
@@ -1237,10 +1512,10 @@ fn parse_ps_command_line(line: &str) -> Option<(u32, u32, &str)> {
 }
 
 #[cfg(unix)]
-fn ps_command_table() -> Option<PsTable> {
+fn ps_command_table(columns: &str) -> Option<PsTable> {
     use std::collections::HashMap;
     let out = match std::process::Command::new("ps")
-        .args(["-Ao", "pid=,ppid=,args="])
+        .args(["-Ao", columns])
         .output()
     {
         Ok(o) if o.status.success() => o.stdout,
@@ -1259,6 +1534,15 @@ fn ps_command_table() -> Option<PsTable> {
     Some((cmd, children))
 }
 
+#[cfg(unix)]
+fn parent_map(children: &std::collections::HashMap<u32, Vec<u32>>) -> ProcessParents {
+    children
+        .iter()
+        .flat_map(|(&parent, kids)| kids.iter().map(move |&pid| (pid, parent)))
+        .collect()
+}
+
+pub(crate) type ProcessParents = std::collections::HashMap<u32, u32>;
 type ProcessTrees = std::collections::HashMap<u32, Vec<(u32, u16)>>;
 type ProcessCommands = std::collections::HashMap<u32, Vec<String>>;
 
@@ -1271,11 +1555,15 @@ fn pane_process_snapshot(
     roots: &[u32],
     include_trees: bool,
     include_commands: bool,
+    parents: Option<&mut ProcessParents>,
 ) -> (ProcessTrees, Option<ProcessCommands>) {
     use std::collections::{HashMap, HashSet};
     let Some((commands_by_pid, children)) = ps_table() else {
         return (HashMap::new(), None);
     };
+    if let Some(out) = parents {
+        *out = parent_map(&children);
+    }
     let trees: ProcessTrees = if include_trees {
         roots
             .iter()
@@ -1334,8 +1622,9 @@ fn pane_process_snapshot(
     roots: &[u32],
     include_trees: bool,
     include_commands: bool,
+    parents: Option<&mut ProcessParents>,
 ) -> (ProcessTrees, Option<ProcessCommands>) {
-    windows::pane_process_snapshot(roots, include_trees, include_commands)
+    windows::pane_process_snapshot(roots, include_trees, include_commands, parents)
         .unwrap_or_else(|| (ProcessTrees::new(), None))
 }
 
@@ -1344,6 +1633,7 @@ fn pane_process_snapshot(
     _roots: &[u32],
     _include_trees: bool,
     _include_commands: bool,
+    _parents: Option<&mut ProcessParents>,
 ) -> (ProcessTrees, Option<ProcessCommands>) {
     (ProcessTrees::new(), None)
 }
@@ -1352,8 +1642,11 @@ fn pane_process_snapshot(
 /// from one platform snapshot. This batched form lets agent detection cover
 /// every pane without one process-table operation per pane. `None` means the
 /// platform cannot tell.
-pub fn descendant_commands(roots: &[u32]) -> Option<ProcessCommands> {
-    pane_process_snapshot(roots, false, true).1
+pub fn descendant_commands(
+    roots: &[u32],
+    parents: Option<&mut ProcessParents>,
+) -> Option<ProcessCommands> {
+    pane_process_snapshot(roots, false, true, parents).1
 }
 
 /// Every process running under `root` (inclusive), depth-first, newest branch
@@ -1366,9 +1659,20 @@ pub fn descendant_commands(roots: &[u32]) -> Option<ProcessCommands> {
 /// one bounded platform process snapshot and walks the result. Empty on
 /// unsupported platforms, and on any failure — the caller degrades to showing
 /// just the pane's own command.
-#[cfg(unix)]
 pub fn process_tree(root: u32) -> Vec<ProcInfo> {
-    let Some((cmd, children)) = ps_table() else {
+    inspect_process_tree(root, false)
+}
+
+/// Private restored panes request only executable names from the OS. This
+/// also covers descendants which quote, split or otherwise transform argv.
+#[cfg(unix)]
+pub fn inspect_process_tree(root: u32, names_only: bool) -> Vec<ProcInfo> {
+    let table = if names_only {
+        names_only_table()
+    } else {
+        ps_table()
+    };
+    let Some((cmd, children)) = table else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1397,12 +1701,12 @@ pub fn process_tree(root: u32) -> Vec<ProcInfo> {
 }
 
 #[cfg(windows)]
-pub fn process_tree(root: u32) -> Vec<ProcInfo> {
-    windows::process_tree(root)
+pub fn inspect_process_tree(root: u32, names_only: bool) -> Vec<ProcInfo> {
+    windows::inspect_process_tree(root, names_only)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn process_tree(_root: u32) -> Vec<ProcInfo> {
+pub fn inspect_process_tree(_root: u32, _names_only: bool) -> Vec<ProcInfo> {
     Vec::new()
 }
 
@@ -1428,13 +1732,14 @@ pub fn scan_pane_runtime(
     roots: &[u32],
     include_commands: bool,
 ) -> (Vec<PaneCwdEvidence>, Option<ProcessCommands>) {
-    scan_pane_runtime_scoped(roots, include_commands.then_some(roots))
+    scan_pane_runtime_scoped(roots, include_commands.then_some(roots), None)
 }
 
 /// One OS snapshot, with independent CWD and command-projection demands.
 pub fn scan_pane_runtime_scoped(
     cwd_roots: &[u32],
     command_roots: Option<&[u32]>,
+    parents: Option<&mut ProcessParents>,
 ) -> (Vec<PaneCwdEvidence>, Option<ProcessCommands>) {
     let mut roots = cwd_roots.to_vec();
     if let Some(commands) = command_roots {
@@ -1443,7 +1748,7 @@ pub fn scan_pane_runtime_scoped(
         roots.dedup();
     }
     let mut cache = std::collections::HashMap::new();
-    let (trees, commands) = pane_process_snapshot(&roots, true, command_roots.is_some());
+    let (trees, commands) = pane_process_snapshot(&roots, true, command_roots.is_some(), parents);
     let evidence = cwd_roots
         .iter()
         .map(|&root| {
@@ -1676,6 +1981,38 @@ mod tests {
             Ok(()) => assert!(after.rlim_cur >= super::OPEN_FILES_TARGET.min(after.rlim_max)),
             Err(_) => assert_eq!(after.rlim_cur, before.rlim_cur),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_accepts_a_target_that_cannot_sync_but_not_a_real_failure() {
+        // The null device rejects sync, as some shared filesystems do.
+        let null = std::fs::File::open("/dev/null").unwrap();
+        assert!(null.sync_all().is_err());
+        assert!(super::sync_file(&null).is_ok());
+        for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EBADF] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(!super::sync_is_unsupported(&error), "{error}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn process_ancestry_matches_the_full_table() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let parents = super::process_ancestry(&[child.id(), u32::MAX]).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        let own = std::process::id();
+        assert_eq!(parents.get(&child.id()), Some(&own));
+        assert_eq!(
+            parents.get(&own),
+            super::process_parents().unwrap().get(&own)
+        );
+        assert!(!parents.contains_key(&u32::MAX));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1912,7 +2249,7 @@ mod tests {
         let (cwd_only, commands) = super::scan_pane_runtime(&[pid], false);
         assert_eq!(cwd_only.len(), 1);
         assert!(commands.is_none(), "command projection is demand-driven");
-        let (no_cwds, commands) = super::scan_pane_runtime_scoped(&[], Some(&[pid]));
+        let (no_cwds, commands) = super::scan_pane_runtime_scoped(&[], Some(&[pid]), None);
         assert!(
             no_cwds.is_empty(),
             "unrequested CWDs do not receive Git probes"
@@ -1920,6 +2257,51 @@ mod tests {
         assert!(
             commands.unwrap().contains_key(&pid),
             "independent process demand remains represented"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_stat_identity_keeps_spaced_comm_and_ppid() {
+        let stat = "42 (my proc) S 7 1 1 0 -1";
+        assert_eq!(
+            super::proc_stat_identity(stat),
+            Some(("my proc".to_string(), 7))
+        );
+        let nested = "9 (a) b) R 3";
+        assert_eq!(
+            super::proc_stat_identity(nested),
+            Some(("a) b".to_string(), 3))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_only_inspection_lists_children_without_argv() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("31")
+            .spawn()
+            .expect("spawn sleep");
+        let names = super::inspect_process_tree(std::process::id(), true);
+        let full = super::process_tree(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let found = names
+            .iter()
+            .find(|process| process.pid == child.id())
+            .expect("names-only tree includes the child");
+        assert!(found.command.contains("sleep"), "comm is kept: {found:?}");
+        assert!(
+            !found.command.contains("31"),
+            "names-only must not read argv: {found:?}"
+        );
+        let full = full
+            .iter()
+            .find(|process| process.pid == child.id())
+            .expect("full tree includes the child");
+        assert!(
+            full.command.contains("31"),
+            "the argv path still reads arguments: {full:?}"
         );
     }
 
